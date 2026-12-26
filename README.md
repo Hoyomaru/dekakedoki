@@ -13,7 +13,15 @@
 ## 入れ方
 
 1. iPhone に Scriptable を入れる
-2. [`dekakedoki.js`](dekakedoki.js) を、iCloud Drive の Scriptable フォルダに置く（または、Scriptable で新しいスクリプトを作って中身を貼る）
+2. Scriptable の「+」で新しいスクリプトを作り、次の4行を貼って1回動かす。一覧に `dekakedoki` が増えたら、この4行のスクリプトは消してよい
+
+   ```js
+   const url = "https://raw.githubusercontent.com/Hoyomaru/dekakedoki/main/dekakedoki.js"
+   const local = FileManager.local()
+   const fm = local.isFileStoredIniCloud(module.filename) ? FileManager.iCloud() : local
+   fm.writeString(fm.joinPath(fm.documentsDirectory(), "dekakedoki.js"), await new Request(url).loadString())
+   ```
+
 3. Scriptable で開き、家の場所を決める。カレンダー・位置情報・通知を許可する
 4. ホーム画面に Scriptable のウィジェットを置き、「ウィジェットを編集」でこのスクリプトを選ぶ
 
