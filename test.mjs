@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 
 const source = readFileSync(new URL("./dekakedoki.js", import.meta.url), "utf8");
 assert.match(source, /\nawait main\(\);\s*$/);
-const body = source.replace(/\nawait main\(\);\s*$/, "\nreturn { main, parseLocation, pickItinerary, load, stateOf, viewOf, buildWidget, travelLine, taskLine, update, isNewer, readSchedule, readTask, importText, startTask, stopTask, finishTask, suggestTask, setCheck, book: () => book, settings: () => settings };");
+const body = source.replace(/\nawait main\(\);\s*$/, "\nreturn { main, parseLocation, pickItinerary, load, stateOf, viewOf, buildWidget, travelLine, taskLine, rainLine, update, isNewer, readSchedule, readTask, importText, startTask, stopTask, finishTask, suggestTask, setCheck, book: () => book, settings: () => settings };");
 const AsyncFunction = (async () => {}).constructor;
 
 const MIN = 60000;
@@ -120,7 +120,16 @@ const NEAR = "35.7100,139.6000"; // 家から約2km
 const FAR = "35.6580,139.7016"; //  家から約12km
 
 // 自転車20分・車15分・徒歩50分。電車は渡されたもの
-const fake = (itineraries = []) => async (url) => {
+// sky は { 時刻: [降水確率, mm, 雪] }。時刻はその1時間の終わり
+const dry = {};
+const weather = (sky) => {
+  const from = at("00:00").getTime();
+  const pick = (k) => Array.from({ length: 96 }, (_, i) => Object.entries(sky).find(([t]) => at(t).getTime() === from + i * 60 * MIN)?.[1][k] ?? 0);
+  return { json: { hourly: { time: Array.from({ length: 96 }, (_, i) => from / 1000 + i * 3600), precipitation_probability: pick(0), precipitation: pick(1), snowfall: pick(2) } } };
+};
+const isSky = (url) => /open-meteo/.test(url.hostname ?? url);
+const fake = (itineraries = [], sky = dry) => async (url) => {
+  if (isSky(url)) return weather(sky);
   const mode = url.searchParams.get("directModes");
   if (mode) return { json: { direct: [{ duration: { BIKE: 1200, CAR: 900, WALK: 3000 }[mode] }], itineraries: [] } };
   return { json: { direct: [], itineraries } };
@@ -168,7 +177,8 @@ const tests = {
     const ph = phone({ now: at("12:00"), files: saved(), fetcher: fake(), events: [event("a", "14:00", "15:00", NEAR)] });
     await (await ph.boot()).load();
     await (await ph.boot()).load();
-    assert.equal(ph.log.requests.length, 1);
+    assert.equal(ph.log.requests.filter((u) => !isSky(u)).length, 1);
+    assert.equal(ph.log.requests.filter(isSky).length, 2); // 家と行き先で1回ずつ
   },
 
   async "続きの予定は前の場所から向かい、準備は前の終わりより前にしない"() {
@@ -205,8 +215,9 @@ const tests = {
       const ph = phone({ now: at("12:00"), files: saved(), fetcher, events: [event("a", "14:00", "15:00", NEAR)] });
       const [p] = (await (await ph.boot()).load()).plans;
       assert.ok(p.rough && p.minutes > 5 && p.minutes < 30, String(p.minutes));
+      const before = ph.log.requests.length;
       await (await ph.boot()).load();
-      assert.equal(ph.log.requests.length, 1);
+      assert.equal(ph.log.requests.length, before);
     }
   },
 
@@ -442,7 +453,102 @@ const tests = {
     const key = `BIKE:${HOME.lat.toFixed(5)},${HOME.lon.toFixed(5)}:35.71000,139.60000`;
     const ph = phone({ now: at("12:00"), files: saved({ minutes: { [key]: 9 } }), fetcher: fake(), events: [event("a", "14:00", "15:00", NEAR)] });
     const [p] = (await (await ph.boot()).load()).plans;
-    assert.deepEqual([p.minutes, p.rough, ph.log.requests.length], [9, false, 0]);
+    assert.deepEqual([p.minutes, p.rough, ph.log.requests.filter((u) => !isSky(u)).length], [9, false, 0]);
+  },
+
+  async "雨は、移動している時間帯だけを見る"() {
+    // 行き 13:32〜14:00、帰り 15:00〜15:20
+    const line = async (sky, more = {}, extra = {}) => {
+      const ph = phone({ now: at("12:00"), files: saved(more), fetcher: fake([], sky), events: [event("a", "14:00", "15:00", NEAR)], ...extra });
+      const app = await ph.boot();
+      return app.rainLine((await app.load()).plans[0]);
+    };
+    assert.equal(await line({ "14:00": [70, 1, 0] }), "☔ 雨  行き70%");
+    assert.equal(await line({ "16:00": [60, 1, 0] }), "☔ 雨  帰り60%");
+    assert.equal(await line({ "14:00": [70, 1, 0], "16:00": [60, 1, 0] }), "☔ 雨  行き70%・帰り60%");
+    assert.equal(await line({ "13:00": [100, 9, 0], "15:00": [100, 9, 0], "17:00": [100, 9, 0] }), null);
+    assert.equal(await line({ "14:00": [49, 0.4, 0] }), null);
+    assert.equal(await line({ "14:00": [40, 1.2, 0] }), "☔ 雨  行き1.2mm");
+    assert.equal(await line({ "14:00": [80, 1, 2] }), "☔ 雪  行き80%");
+    assert.equal(await line({ "14:00": [40, 0, 0] }, { rainPercent: 30 }), "☔ 雨  行き40%");
+    assert.equal(await line({ "14:00": [90, 5, 0] }, { rainOn: false }), null);
+    assert.equal(await line({ "14:00": [90, 5, 0] }, { modes: { [NEAR]: "CAR" } }), null);
+  },
+
+  async "続きの予定では、直行する分を帰りとして数えない"() {
+    const rain = async (second) => {
+      const events = [event("a", "13:00", "14:00", NEAR), event("b", "15:00", "16:00", second)];
+      const sky = { "15:00": [70, 1, 0], "17:00": [60, 1, 0] };
+      const app = await phone({ now: at("09:00"), files: saved({ modes: { [FAR]: "BIKE" } }), fetcher: fake([], sky), events }).boot();
+      return (await app.load()).plans.map(app.rainLine);
+    };
+    assert.deepEqual(await rain(FAR), [null, "☔ 雨  行き70%・帰り60%"]);
+    assert.deepEqual(await rain(NEAR), [null, null]); // 同じ場所なら移動しない
+    assert.deepEqual(await rain(null), ["☔ 雨  帰り70%", null]);
+  },
+
+  async "雨なら、車と電車での出発時刻も添えて早めに知らせる"() {
+    const train = [{ startTime: at("13:10").toISOString(), endTime: at("13:50").toISOString(), transfers: 0, legs: [] }];
+    const notices = async (itineraries, sky, more = {}) => {
+      const ph = phone({ now: at("09:00"), files: saved(more), fetcher: fake(itineraries, sky), events: [event("歯医者", "14:00", "15:00", NEAR)] });
+      await (await ph.boot()).main();
+      return Object.fromEntries([...ph.pending.values()].map((n) => [n.identifier.split(":")[1], n]));
+    };
+    const wet = { "14:00": [70, 1, 0] };
+    const both = await notices(train, wet);
+    // いちばん早いのは電車の 13:10 出発、準備 12:50。その30分前
+    assert.deepEqual(both.rain.date, at("12:20"));
+    assert.equal(both.rain.title, "雨が降りそうです");
+    // 車は 15分×2、停める5分、早め5分で 13:20
+    assert.equal(both.rain.body, "歯医者　☔ 雨  行き70%\n車なら 13:20 出発（30分）\n電車・バスなら 13:10 出発（40分）");
+    assert.match(both.prep.body, /☔ 雨  行き70%/);
+    const noTrain = await notices([], wet);
+    assert.doesNotMatch(noTrain.rain.body, /電車/);
+    assert.deepEqual(noTrain.rain.date, at("12:30"));
+    assert.equal((await notices(train, { "16:00": [70, 1, 0] })).rain.title, "帰りに雨が降りそうです");
+    assert.match((await notices(train, wet, { modes: { [NEAR]: "TRANSIT" } })).rain.body, /傘を忘れずに/);
+    assert.equal((await notices(train, dry)).rain, undefined);
+  },
+
+  async "予報が晴れに変わったら、雨の通知は消える"() {
+    const pending = new Map();
+    const events = [event("a", "14:00", "15:00", NEAR)];
+    const files = saved();
+    const kinds = () => [...pending.keys()].map((k) => k.split(":")[1]).sort();
+    await (await phone({ now: at("09:00"), files, pending, events, fetcher: fake([], { "14:00": [70, 1, 0] }) }).boot()).main();
+    assert.deepEqual(kinds(), ["leave", "prep", "rain"]);
+    await (await phone({ now: at("10:30"), files, pending, events, fetcher: fake([], dry) }).boot()).main();
+    assert.deepEqual(kinds(), ["leave", "prep"]);
+  },
+
+  async "朝早い予定の雨は、寝ている間に知らせず、夜の画面に出す"() {
+    const next = (t) => new Date(at(t).getTime() + 24 * 60 * MIN);
+    const early = { ...event("早番", "07:30", "15:00", NEAR), startDate: next("07:30"), endDate: next("15:00") };
+    const sky = async (url) => {
+      if (!isSky(url)) return fake()(url);
+      const res = weather(dry);
+      res.json.hourly.precipitation_probability[24 + 8] = 80;
+      return res;
+    };
+    const ph = phone({ now: at("22:30"), files: saved(), fetcher: sky, events: [early], config: { widgetFamily: "medium" } });
+    await (await ph.boot()).main();
+    const rain = [...ph.pending.values()].find((n) => n.identifier.includes("rain"));
+    assert.equal(stamp(rain.date), "01/19 06:27"); // 準備 6:42 の15分前に起きる
+    assert.ok(ph.log.widget.all.some((i) => i.text === "明日 ☔ 雨  行き80%"));
+  },
+
+  async "雨の表示はウィジェットの大きさによらず出て、天気が取れなくても動く"() {
+    for (const widgetFamily of ["small", "medium", "accessoryRectangular"]) {
+      for (const now of ["12:00", "13:20"]) {
+        const ph = phone({ now: at(now), files: saved(), fetcher: fake([], { "14:00": [70, 1, 0] }), events: [event("a", "14:00", "15:00", NEAR)], config: { widgetFamily } });
+        await (await ph.boot()).main();
+        assert.ok(ph.log.widget.all.some((i) => /☔/.test(i.text)), `${widgetFamily} ${now}`);
+      }
+    }
+    const down = async (url) => { if (isSky(url)) throw new Error("offline"); return fake()(url); };
+    const ph = phone({ now: at("12:00"), files: saved(), fetcher: down, events: [event("a", "14:00", "15:00", NEAR)] });
+    await (await ph.boot()).main();
+    assert.equal(ph.pending.size, 2);
   },
 
   async "残り時間は決めた時間より前には出さない"() {
@@ -475,7 +581,8 @@ const tests = {
     const task = (id, more = {}) => ({ id, title: id, minutes: 30, due: null, link: null, errand: false, spent: 0, startedAt: null, doneAt: null, ...more });
     const world = () => ({
       now: at("13:20"),
-      fetcher: async (url) => (/AddressSearch|geocode/.test(url.pathname) ? { json: [] } : fake()(url)),
+      fetcher: async (url) => (/AddressSearch|geocode/.test(url.pathname) ? { json: [] } : fake([{ startTime: at("13:30").toISOString(), endTime: at("13:50").toISOString(), transfers: 0, legs: [] }], { "14:00": [80, 2, 0], "18:00": [90, 3, 1] })(url)),
+      
       me: [35.7065, 139.59],
       config: { runsInWidget: false, runsInApp: true },
       files: { ...saved(), ...saveBook({
@@ -515,7 +622,7 @@ const tests = {
         }
       }
     }
-    for (const title of ["移動手段", "所要時間（分）", "ここで合っていますか？", "見つかりませんでした", "どれを入れますか？", "仮予定", "どの予定の前にやりますか？", "頭の中を書き出す", "変えていません", "1件をタスクに入れました"]) assert.ok(seen.has(title), title);
+    for (const title of ["移動手段", "所要時間（分）", "ここで合っていますか？", "見つかりませんでした", "どれを入れますか？", "仮予定", "どの予定の前にやりますか？", "頭の中を書き出す", "変えていません", "1件をタスクに入れました", "雨を知らせる降水確率（%）"]) assert.ok(seen.has(title), title);
     console.log(`    ${rows}行を ${taps}通り押した`);
   },
 
@@ -556,7 +663,7 @@ const live = {
     const run = async (mode) => {
       const app = await phone({ now: at("07:00"), files: saved({ modes: Object.fromEntries(events.map((e) => [e.location, mode])) }), fetcher, events }).boot();
       for (const p of (await app.load()).plans) {
-        console.log(`    ${p.title} ${p.place.lat.toFixed(4)},${p.place.lon.toFixed(4)} ${app.travelLine(p)} 出発 ${p.leaveAt.toTimeString().slice(0, 5)} ${p.via || ""}`);
+        console.log(`    ${p.title} ${p.place.lat.toFixed(4)},${p.place.lon.toFixed(4)} ${app.travelLine(p)} ${app.rainLine(p) || ""} 出発 ${p.leaveAt.toTimeString().slice(0, 5)} ${p.via || ""}`);
         assert.ok(!p.rough && !p.warning);
         assert.ok(Math.abs(p.place.lat - 35.715) < 0.01 && Math.abs(p.place.lon - 139.777) < 0.01);
       }

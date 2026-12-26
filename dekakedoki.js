@@ -1,8 +1,9 @@
 // でかけどき — カレンダーの予定から逆算して、準備開始と出発までの残り時間を出す（Scriptable 用）
 // 経路と施設名: Transitous (https://transitous.org/sources/) / © OpenStreetMap contributors
 // 住所: 国土地理院 住所検索
+// 天気: Open-Meteo.com (CC BY 4.0)
 
-const VERSION = "0.3.0";
+const VERSION = "0.4.0";
 const REPO = "https://github.com/Hoyomaru/dekakedoki"; // Transitous の利用条件で、連絡先として名乗る
 const UPDATE_URL = "https://raw.githubusercontent.com/Hoyomaru/dekakedoki/main/dekakedoki.js";
 
@@ -13,6 +14,7 @@ const LOOKAHEAD = 48 * HOUR; // 移動時間まで調べる範囲
 const LINK_RANGE = 14 * DAY; // タスクとつなげる予定の範囲
 const CHAIN_GAP = 3 * HOUR; // 前の予定の終わりからこの時間以内なら、前の場所から直接向かうとみなす
 const NIGHT_LEAD = 2 * HOUR; // ベッドに入る時刻のこれだけ前から、おやすみモードにする
+const RAIN_LEAD = 30 * MIN; // 雨の知らせは、いちばん早く動く場合の準備開始よりこれだけ前に出す
 const NOTIFY_PREFIX = "dekakedoki:";
 const WAKE_WORD = "起きる時刻"; // ショートカットからこの言葉で呼ぶと、起きる時刻を返す
 const TASK_WORD = "タスク"; // ウィジェットの Parameter に入れると、タスク専用になる
@@ -34,6 +36,8 @@ const DEFAULTS = {
   park: { BIKE: 3, CAR: 5 }, // 停めて歩く分
   showHours: 3, //      残り時間を何時間前から出すか
   track: false, //      移動中に現在地を見て、出発・到着・遅れを判断する
+  rainOn: true, //      雨の知らせ
+  rainPercent: 50, //   この降水確率から知らせる
   nightOn: true, //     おやすみモード
   wake: "7:00", //      いつもの起きる時刻
   wakeLead: 15, //      起きてから準備を始めるまでの分
@@ -288,6 +292,22 @@ function modeFor(key, raw, from, to) {
   return km(from, to) <= settings.bikeMaxKm ? "BIKE" : "CAR";
 }
 
+// 到着から逆算した、その移動手段での出発時刻
+async function travelFor(mode, from, to, start) {
+  const park = settings.park[mode] || 0;
+  const target = new Date(start - (settings.early + park) * MIN);
+  const fixed = settings.minutes[routeKey(mode, from, to)];
+  const route = mode === "TRANSIT" && !fixed ? await transitRoute(from, to, target) : null;
+  if (route) {
+    const [leaveAt, arriveAt] = [new Date(route.leave), new Date(route.arrive)];
+    return { mode, park, leaveAt, arriveAt, minutes: Math.round((arriveAt - leaveAt) / MIN), rough: false, via: route.via };
+  }
+  const direct = fixed || mode === "TRANSIT" ? null : await directMinutes(from, to, mode);
+  const rough = !fixed && direct === null;
+  const minutes = fixed || (rough ? roughMinutes(from, to, mode) : withTraffic(direct, mode));
+  return { mode, park, leaveAt: new Date(target - minutes * MIN), minutes, rough };
+}
+
 async function makePlan(ev, previous) {
   const key = eventKey(ev);
   const raw = (ev.location || "").trim();
@@ -315,23 +335,7 @@ async function makePlan(ev, previous) {
   if (!from) return { ...plan, warning: "家の場所が未設定" };
 
   plan.from = from;
-  plan.mode = modeFor(key, raw, from, plan.place);
-  plan.park = settings.park[plan.mode] || 0;
-  const target = new Date(plan.start - (settings.early + plan.park) * MIN);
-
-  const fixed = settings.minutes[routeKey(plan.mode, from, plan.place)];
-  const route = plan.mode === "TRANSIT" && !fixed ? await transitRoute(from, plan.place, target) : null;
-  if (route) {
-    plan.leaveAt = new Date(route.leave);
-    plan.arriveAt = new Date(route.arrive);
-    plan.minutes = Math.round((plan.arriveAt - plan.leaveAt) / MIN);
-    plan.via = route.via;
-  } else {
-    const direct = fixed || plan.mode === "TRANSIT" ? null : await directMinutes(from, plan.place, plan.mode);
-    plan.rough = !fixed && direct === null;
-    plan.minutes = fixed || (plan.rough ? roughMinutes(from, plan.place, plan.mode) : withTraffic(direct, plan.mode));
-    plan.leaveAt = new Date(target - plan.minutes * MIN);
-  }
+  Object.assign(plan, await travelFor(modeFor(key, raw, from, plan.place), from, plan.place, plan.start));
 
   plan.prepAt = new Date(plan.leaveAt - settings.prep * MIN);
   if (chained && !own.origin) plan.prepAt = new Date(Math.min(plan.leaveAt, Math.max(plan.prepAt, previous.end)));
@@ -364,6 +368,65 @@ function stateOf(plan, now = new Date()) {
   if (now < plan.prepAt) return { kind: "calm", label: "準備開始まで", to: plan.prepAt, next: plan.prepAt };
   if (now < plan.leaveAt) return { kind: "prep", label: "出発まで", to: plan.leaveAt, next: plan.leaveAt };
   return { kind: "late", label: "もう出る時間・開始まで", to: plan.start, next: plan.start };
+}
+
+// ---------- 雨 ----------
+
+// 位置は約1kmに丸めて送る
+function forecast(point) {
+  const [latitude, longitude] = [point.lat.toFixed(2), point.lon.toFixed(2)];
+  return cached(`sky:${latitude},${longitude}`, HOUR, async () => {
+    const { hourly } = await getJSON("https://api.open-meteo.com/v1/forecast", {
+      latitude,
+      longitude,
+      hourly: "precipitation_probability,precipitation,snowfall",
+      timeformat: "unixtime",
+      forecast_days: 4,
+    });
+    return { from: hourly.time[0] * 1000, chance: hourly.precipitation_probability, mm: hourly.precipitation, snow: hourly.snowfall };
+  });
+}
+
+// 出発地と目的地の、その時間帯でいちばん降りそうな1時間。降らなそうなら null
+async function rainDuring(points, start, end) {
+  let worst = null;
+  for (const point of points) {
+    const sky = await forecast(point);
+    (sky?.chance || []).forEach((value, i) => {
+      const until = sky.from + i * HOUR; // 予報の値は、その時刻までの1時間のもの
+      if (until <= start || until - HOUR >= end) return;
+      const [chance, mm] = [value || 0, sky.mm[i] || 0];
+      if (chance < settings.rainPercent && mm < 0.5) return;
+      if (!worst || chance > worst.chance) worst = { chance, mm, snow: sky.snow[i] > 0 };
+    });
+  }
+  return worst;
+}
+
+// 行きと帰りの雨を見て、自転車と徒歩なら、ほかの手段での出発時刻も用意する。
+// 次の予定へ直行するなら帰りは見ない（次の予定の行きとして見る）
+async function lookAtSky(plan, goesOn) {
+  if (!settings.rainOn || !plan.leaveAt || plan.mode === "CAR" || km(plan.from, plan.place) < 0.2) return;
+  const back = settings.home || plan.from;
+  const go = plan.departedAt ? null : await rainDuring([plan.from, plan.place], plan.leaveAt, plan.start);
+  const home = goesOn ? null : await rainDuring([plan.place, back], plan.end, new Date(plan.end.getTime() + plan.minutes * MIN));
+  if (!go && !home) return;
+  plan.rain = { go, home, others: [] };
+  if (plan.departedAt || !["BIKE", "WALK"].includes(plan.mode)) return;
+  for (const mode of ["CAR", "TRANSIT"]) {
+    const other = await travelFor(mode, plan.from, plan.place, plan.start);
+    if (mode === "TRANSIT" && other.rough) continue; // 便が見つからない
+    plan.rain.others.push({ ...other, prepAt: new Date(other.leaveAt - settings.prep * MIN) });
+  }
+}
+
+const rainName = ({ go, home }) => ((go || home).snow ? "雪" : "雨");
+
+function rainLine(plan) {
+  if (!plan?.rain) return null;
+  const { go, home } = plan.rain;
+  const part = (word, r) => r && `${word}${r.chance >= settings.rainPercent ? `${r.chance}%` : `${r.mm}mm`}`;
+  return `☔ ${rainName(plan.rain)}  ${[part("行き", go), part("帰り", home)].filter(Boolean).join("・")}`;
 }
 
 // ---------- 移動中の現在地 ----------
@@ -687,6 +750,7 @@ async function load(now = new Date()) {
     if (plan.place) previous = plan;
   }
   markConflicts(all);
+  for (const plan of all) if (plan.start > now) await lookAtSky(plan, all.some((p) => p.from && p.from === plan.place));
   if (settings.track) await follow(all, now);
   saveCache();
 
@@ -737,6 +801,20 @@ function taskLine(task, ctx, now = new Date()) {
 
 // ---------- 通知 ----------
 
+const rainTitle = (rain) => `${rain.go ? "" : "帰りに"}${rainName(rain)}が降りそうです`;
+const otherLine = (o) => `${MODES[o.mode]}なら ${hhmm(o.leaveAt)} 出発（${duration(o.minutes)}）`;
+
+function rainBody(plan) {
+  const { others } = plan.rain;
+  return [`${plan.title}　${rainLine(plan)}`, ...(others.length ? others.map(otherLine) : ["傘を忘れずに"])].join("\n");
+}
+
+// ほかの手段に替えても間に合う時刻に知らせる。寝ている間は避けて、起きる時刻にする
+function rainNoticeAt(plan, night) {
+  const at = new Date(Math.min(plan.prepAt, ...plan.rain.others.map((o) => o.prepAt)) - RAIN_LEAD);
+  return at > night.bedAt && at < night.wakeAt ? night.wakeAt : at;
+}
+
 function wantedNotices(ctx, now) {
   const wanted = [];
   const add = (id, date, title, body) => {
@@ -748,8 +826,10 @@ function wantedNotices(ctx, now) {
       add(`start:${p.key}`, new Date(p.start - 5 * MIN), "あと5分で始まります", p.title);
       continue;
     }
-    if (p.prepAt < p.leaveAt) add(`prep:${p.key}`, p.prepAt, "準備を始める時間です", `${p.title}　出発は ${hhmm(p.leaveAt)}`);
-    add(`leave:${p.key}`, p.leaveAt, "出発する時間です", `${p.title}　${travelLine(p)}　開始 ${hhmm(p.start)}`);
+    const rain = rainLine(p) ? `\n${rainLine(p)}` : "";
+    if (rain) add(`rain:${p.key}`, rainNoticeAt(p, ctx.night), rainTitle(p.rain), rainBody(p));
+    if (p.prepAt < p.leaveAt) add(`prep:${p.key}`, p.prepAt, "準備を始める時間です", `${p.title}　出発は ${hhmm(p.leaveAt)}${rain}`);
+    add(`leave:${p.key}`, p.leaveAt, "出発する時間です", `${p.title}　${travelLine(p)}　開始 ${hhmm(p.start)}${rain}`);
   }
   if (settings.wakeNotice) {
     const { wakeAt, first } = ctx.night;
@@ -780,7 +860,7 @@ async function syncNotices(ctx, now = new Date()) {
 }
 
 // ---------- ウィジェットに出す中身 ----------
-// { kind, title, label, timer, big, lines, buttons, toggles, next, inline }
+// { kind, title, label, timer, big, alert, lines, buttons, toggles, next, inline }
 
 function planView(ctx, plan, state, now) {
   const later = ctx.plans[1];
@@ -789,6 +869,7 @@ function planView(ctx, plan, state, now) {
     title: plan.title,
     label: state.label,
     timer: state.to,
+    alert: rainLine(plan),
     next: state.next,
     lines: [plan.mode === "NONE" ? `${dayLabel(plan.start, now)} ${timesLine(plan)}` : timesLine(plan)],
     buttons: [],
@@ -838,6 +919,7 @@ function nightView(ctx, now) {
     label: inBed ? "起きるまで" : "ベッドに入るまで",
     timer: inBed ? wakeAt : bedAt,
     next: inBed ? new Date(wakeAt - HOUR) : bedAt,
+    alert: ctx.night.first && rainLine(ctx.night.first) ? `${dayLabel(ctx.night.first.start, now)} ${rainLine(ctx.night.first)}` : null,
     lines: [`起きる時刻 ${hhmm(wakeAt)}`],
     buttons: [],
     toggles: settings.nightChecks.map((item) => ({ title: item, isOn: checked.includes(item), id: `check:${item}` })),
@@ -936,7 +1018,7 @@ function buildWidget(ctx, family, now = new Date(), only = null) {
     if (view.label) put(w, view.label, Font.systemFont(12));
     if (view.timer) putTimer(w, view.timer, Font.boldSystemFont(round ? 14 : 22));
     else put(w, view.big, Font.boldSystemFont(round ? 11 : 15), null, 1, 2);
-    if (!round) put(w, view.title, Font.systemFont(12));
+    if (!round) put(w, view.alert || view.title, Font.systemFont(12));
     return w;
   }
 
@@ -953,7 +1035,8 @@ function buildWidget(ctx, family, now = new Date(), only = null) {
 
   const toggles = (view.toggles || []).slice(0, small ? 2 : 3);
   const controls = toggles.length || view.buttons.length;
-  for (const line of view.lines.slice(0, controls ? 1 : small ? 2 : 3)) put(w, line, Font.systemFont(11), fg, 0.85);
+  const lines = [view.alert, ...view.lines].filter(Boolean);
+  for (const line of lines.slice(0, controls ? 1 : small ? 2 : 3)) put(w, line, Font.systemFont(11), fg, 0.85);
   if (toggles.length) {
     // まだのものを先に出す
     const row = small ? w : w.addStack();
@@ -1064,6 +1147,9 @@ async function eventMenu(plan) {
     if (plan.departedAt) items.push(["「出発した」を取り消す", () => editEvent(plan.key, { departedAt: null, arrivedAt: null })]);
     else items.push(["出発した", () => editEvent(plan.key, { departedAt: new Date().toISOString() })]);
   }
+  for (const o of plan.rain?.others || []) {
+    items.push([`今回は${MODES[o.mode]}で行く（${hhmm(o.leaveAt)} 出発）`, () => editEvent(plan.key, { mode: o.mode })]);
+  }
   if (parseLocation(plan.raw)) {
     items.push(["移動手段を変える", () => changeMode(plan)]);
     if (plan.leaveAt) items.push(["所要時間を自分で決める", () => fixMinutes(plan)]);
@@ -1078,7 +1164,7 @@ async function eventMenu(plan) {
     }]);
   }
   items.push(["この予定の前にやることを足す", () => addTask(plan)]);
-  const detail = [timesLine(plan), travelLine(plan), plan.via, plan.from && `${plan.from.name} → ${plan.place.name}`, plan.conflict];
+  const detail = [timesLine(plan), travelLine(plan), plan.via, plan.from && `${plan.from.name} → ${plan.place.name}`, plan.conflict, rainLine(plan)];
   await menu(plan.title, detail.filter(Boolean).join("\n"), items);
 }
 
@@ -1372,7 +1458,7 @@ async function openApp() {
       const s = stateOf(p);
       addRow(
         `${p.title}　${s.label} ${remaining(s.to)}`,
-        `${dayLabel(p.start)}  ${timesLine(p)}\n${[p.conflict, travelLine(p), p.place?.name].filter(Boolean).join("・")}`.trim(),
+        `${dayLabel(p.start)}  ${timesLine(p)}\n${[rainLine(p), p.conflict, travelLine(p), p.place?.name].filter(Boolean).join("・")}`.trim(),
         () => eventMenu(p)
       );
     }
@@ -1409,6 +1495,9 @@ async function openApp() {
     addRow("車の時間の割り増し", `${settings.carFactor}倍`, () =>
       changeNumber("carFactor", "車の時間の割り増し（倍）", "経路検索は渋滞を見ません。早く着きすぎるなら減らします。", 1, 5));
     addRow("移動中に現在地を見る", onOff(settings.track), changeTrack);
+    addRow("雨の知らせ", onOff(settings.rainOn), () => editSettings((s) => (s.rainOn = !s.rainOn)));
+    addRow("雨を知らせる降水確率", `${settings.rainPercent}% から`, () =>
+      changeNumber("rainPercent", "雨を知らせる降水確率（%）", "確率が低くても、1時間に 0.5mm 以上の予報なら知らせます。", 10, 100));
     addRow("おやすみモード", onOff(settings.nightOn), () => editSettings((s) => (s.nightOn = !s.nightOn)));
     addRow("いつもの起きる時刻", `${settings.wake}　早い予定があれば、その日は早めます`, changeWake);
     addRow("起きてから準備を始めるまで", `${settings.wakeLead}分`, () => changeNumber("wakeLead", "起きてから準備を始めるまで（分）", null, 0, 240));
@@ -1417,7 +1506,7 @@ async function openApp() {
     addRow("寝る前にすること", settings.nightChecks.join("、") || "なし", changeChecks);
     addRow("ウィジェットの見本", null, () => buildWidget(ctx, "medium").presentMedium());
     addRow("使い方", "写真の読み取り、朝のアラームの作り方", () => Safari.openInApp(`${REPO}#readme`, false));
-    addRow("データの出典", "Transitous・© OpenStreetMap contributors・国土地理院", () => Safari.openInApp("https://transitous.org/sources/", false));
+    addRow("データの出典", "Transitous・© OpenStreetMap contributors・国土地理院・Open-Meteo.com", () => Safari.openInApp("https://transitous.org/sources/", false));
     addRow("更新を確認", `いまの版 ${VERSION}`, update);
     table.reload();
   }
