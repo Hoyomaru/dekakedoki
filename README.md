@@ -13,13 +13,18 @@
 ## 入れ方
 
 1. iPhone に Scriptable を入れる
-2. Scriptable の「+」で新しいスクリプトを作り、次の4行を貼って1回動かす。一覧に `dekakedoki` が増えたら、この4行のスクリプトは消してよい
+2. Scriptable の「+」で新しいスクリプトを作り、次のコードを貼って1回動かす。「入りました」と出たら、このスクリプトは消してよい
 
    ```js
    const url = "https://raw.githubusercontent.com/Hoyomaru/dekakedoki/main/dekakedoki.js"
    const local = FileManager.local()
    const fm = local.isFileStoredIniCloud(module.filename) ? FileManager.iCloud() : local
-   fm.writeString(fm.joinPath(fm.documentsDirectory(), "dekakedoki.js"), await new Request(url).loadString())
+   const code = await new Request(url).loadString()
+   const done = new Alert()
+   done.title = "入りました"
+   done.message = "dekakedoki " + code.match(/VERSION = "(.+?)"/)[1]
+   fm.writeString(fm.joinPath(fm.documentsDirectory(), "dekakedoki.js"), code)
+   await done.present()
    ```
 
 3. Scriptable で開き、家の場所を決める。カレンダー・位置情報・通知を許可する
